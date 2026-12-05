@@ -52,6 +52,6 @@ def print_graph(nodes):
         print(f"Node {node.node_id} (Color: {node.color}) has neighbors: {[n for n in node.neighbors]}\n")
 
 # Testiranje funkcionalnosti
-def write_json_to_file(json_data):
-    with open("test.json", 'w') as f:
+def write_json_to_file(json_data, filename="test.json"):
+    with open(filename, 'w', encoding="utf-8") as f:
         f.write(json_data)

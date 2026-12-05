@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+.venv/
+/graph.json
+/coloring_result.txt

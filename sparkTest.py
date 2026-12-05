@@ -1,14 +1,10 @@
 import argparse
-import json
-import random
-from pyspark.sql import SparkSession
 from pyspark.conf import SparkConf
 from pyspark.context import SparkContext
 
 from GraphColoringError import GraphColoringError
-from GraphInitialization import *
-from GraphNode import *
-from GraphSerialization import *
+from GraphInitialization import generate_graph, print_graph, write_json_to_file
+from GraphSerialization import deserialize_graph, serialize_graph
 
 # ---------------- CLI konfiguracija ----------------
 
@@ -30,10 +26,10 @@ parser.add_argument("--coloring-output", type=str, default="coloring_result.txt"
     help="Fajl za cuvanje rezultata bojenja (default: coloring_result.txt)")
 
 parser.add_argument("--max-iters", type=int, default=10,
-    help="Maksimalan broj iteracija po pokušaju (default: 50)")
+    help="Maksimalan broj iteracija po pokušaju (default: 10)")
 
 parser.add_argument("--max-restarts", type=int, default=10,
-    help="Maksimalan broj nasumičnih restarta po k (default: 50)")
+    help="Maksimalan broj pokušaja po k (default: 10)")
 
 args = parser.parse_args()
 
@@ -87,12 +83,11 @@ def create_edges(node):
     return [(min(node.node_id, n), max(node.node_id, n)) for n in set(node.neighbors)]
 
 def assign_candidate_color(node, color_lookup, k):
-    # uzmi samo susjedske boje koje su >= 0 (ignorisi -1/None)
-    neighbor_colors = set()
-    for nid in node.neighbors:
-        c = color_lookup.get(nid, -1)
-        if c is not None and c >= 0:
-            neighbor_colors.add(c)
+    if node.color is not None:
+        node.candidate_color = -1
+        return node
+
+    neighbor_colors = {color_lookup.get(nid) for nid in node.neighbors}
     # deterministicki: najmanja slobodna boja u [0..k-1]
     node.candidate_color = -1  # zasad ne moze
     for c in range(k):
@@ -102,56 +97,30 @@ def assign_candidate_color(node, color_lookup, k):
     return node
 
 def resolve_conflict(edge, node_map):
-    a = node_map.get(edge[0])
-    b = node_map.get(edge[1])
-    if not a or not b:
+    a, b = (node_map.get(node_id) for node_id in edge)
+    if a is None or b is None or a.candidate_color < 0 or a.candidate_color != b.candidate_color:
         return []
 
-    if a.candidate_color >= 0 and a.candidate_color == b.candidate_color:
-        # preferirati cvor sa vecim stepenom, ako su isti uzmi manji id
-        da = len(a.neighbors)
-        db = len(b.neighbors)
-        keep_a = False
-        keep_b = False
-        
-        if da > db:
-            keep_a = True
-        elif db > da:
-            keep_b = True
-        else:
-            keep_a = a.node_id < b.node_id
-            keep_b = not keep_a
+    # The lower degree loses. On a tie, the higher node ID loses.
+    loser = min((a, b), key=lambda n: (len(n.neighbors), -n.node_id))
+    return [(loser.node_id, True)]
 
-        if keep_a:
-            b.candidate_color = -1
-        elif keep_b:
-            a.candidate_color = -1
-        else:
-            if a.node_id > b.node_id:
-                a.candidate_color = -1
-            else:
-                b.candidate_color = -1
 
-    return [a, b]
-
-def finalize_if_stable(node, lookup):
-    # ako kandidat postoji i nijedan susjed nema istu kandidat-boju, zakljucaj je
-    c = node.candidate_color
-    if node.color is None and c is not None and c >= 0:
-        for nid in node.neighbors:
-            if lookup.get(nid, -1) == c:
-                return node 
-        node.color = c
+def commit_candidate(entry):
+    _, (node, lost_conflict) = entry
+    if lost_conflict:
+        node.candidate_color = -1
+    if node.candidate_color >= 0:
+        node.color = node.candidate_color
     return node
 
 def color_with_k(k, max_iters):
 
     rdd = graph_rdd
-    edgesRDD = rdd.flatMap(create_edges).distinct().cache()
 
     for iteration in range(1, max_iters + 1):
-        # 1) broadcast trenutnih kandidata
-        color_map = dict(rdd.map(lambda n: (n.node_id, n.candidate_color)).collect())
+        # 1) broadcast committed colors
+        color_map = rdd.map(lambda n: (n.node_id, n.color)).collectAsMap()
         bc = sc.broadcast(color_map)
 
         # 2) dodijeli kandidate
@@ -161,41 +130,24 @@ def color_with_k(k, max_iters):
         node_map = dict(rdd.map(lambda n: (n.node_id, n)).collect())
         node_map_bc = sc.broadcast(node_map)
 
-        # 4) update samo za promijenjene, ostale ostaju iste
+        # 4) Commit surviving candidates and retain every vertex, including isolates.
+        conflicts = edgesRDD.flatMap(lambda e: resolve_conflict(e, node_map_bc.value)).distinct()
+        rdd = rdd.keyBy(lambda n: n.node_id).leftOuterJoin(
+            conflicts, numPartitions=sc.defaultParallelism
+        ).map(commit_candidate)
 
-        updatedNodesRDD = edgesRDD.flatMap(lambda e: resolve_conflict(e, node_map_bc.value))
-        updById  = updatedNodesRDD.map(lambda n: (n.node_id, n))
-        
-        def pick_node(n1, n2):
-            if n1.candidate_color == -1:
-                return n1
-            if n2.candidate_color == -1:
-                return n2
-            return n1
-
-        rdd = updById.reduceByKey(pick_node).map(lambda kv: kv[1])
-
-
-        # 5) zakljucaj stabilne boje
-        cand_map = dict(rdd.map(lambda n: (n.node_id, n.candidate_color)).collect())
-        cand_bc = sc.broadcast(cand_map)
-        rdd = rdd.map(lambda n: finalize_if_stable(n, cand_bc.value))
-
-        # 6) provjera zavrsetka
+        # 5) provjera zavrsetka
         uncolored = rdd.filter(lambda n: n.color is None).count()
-        total = rdd.count()
-        print(f"[k={k}] Iteration {iteration}: Uncolored {uncolored}/{total}")
+        print(f"[k={k}] Iteration {iteration}: Uncolored {uncolored}/{node_count}")
         if uncolored == 0:
             return True, rdd
 
     return False, rdd
 
 
-# nema smisla pokusavati k=1 ako graf ima vise od 1 cvora
+edgesRDD = graph_rdd.flatMap(create_edges).distinct().cache()
 node_count = graph_rdd.count()
-k_min = 1 if node_count <= 1 else 2
-if k_min == 2:
-    print("Skacem k=1 jer graf ima više od 1 čvora.")
+k_min = 1 if max_neighbors == 0 else 2
 
 last_success_k = None
 last_success_rdd = None
@@ -240,14 +192,13 @@ if last_success_rdd is not None:
     def is_color_valid(node):
         lookup = color_broadcast.value
         myc = node.color
-        for nid in node.neighbors:
-            if lookup.get(nid, None) == myc:
-                return False
-        return True
+        return myc is not None and all(
+            nid in lookup and lookup[nid] != myc for nid in node.neighbors
+        )
 
-    valid_nodes = distinctRDD.filter(is_color_valid).map(lambda n: n.node_id).collect()
-    if len(valid_nodes) != len(final_result):
-        raise GraphColoringError("Nevažeće bojenje: neki susjedi dijele boju.")
+    valid_count = distinctRDD.filter(is_color_valid).count()
+    if valid_count != node_count:
+        raise GraphColoringError("Nevažeće bojenje: čvor nedostaje ili susjedi dijele boju.")
     else:
         print("Valid coloring ✔")
 
@@ -266,7 +217,7 @@ else:
 
 # ponovo snimi graf (ako treba)
 if args.graph_output:
-    write_json_to_file(serialize_graph(graph))
+    write_json_to_file(serialize_graph(graph), args.graph_output)
     print(f"Graph saved to {args.graph_output}")
 
 
